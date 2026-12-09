@@ -1,0 +1,10 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Speaking Frog">
+  <g fill="#a4d95f">
+    <ellipse cx="32" cy="36" rx="29" ry="22"/>
+    <circle cx="18" cy="21" r="13"/><circle cx="46" cy="21" r="13"/>
+  </g>
+  <g fill="white"><circle cx="18" cy="20" r="9"/><circle cx="46" cy="20" r="9"/></g>
+  <g fill="#183a22"><circle cx="20" cy="21" r="5"/><circle cx="44" cy="21" r="5"/>
+    <path d="M13 36q19 10 38 0c-7 18-31 18-38 0z"/>
+  </g>
+</svg>

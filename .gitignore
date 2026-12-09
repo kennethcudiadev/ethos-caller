@@ -1,0 +1,12 @@
+node_modules/
+*.log
+.local/
+helper.pid
+/*.exe
+/release-live/
+/desktop/*.build.exe
+/desktop/*.previous-*.exe
+*.dpapi
+desktop/sea-prep.blob
+desktop/sea-config.json
+desktop/ethos-manifest.json

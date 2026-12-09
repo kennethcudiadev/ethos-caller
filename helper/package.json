@@ -1,0 +1,10 @@
+{
+  "name": "frogvoice-helper",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Loopback helper for Sign in with ChatGPT and Windows speech synthesis.",
+  "engines": {
+    "node": ">=22"
+  }
+}
