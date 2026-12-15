@@ -194,3 +194,13 @@ test("the built-in prompt and briefing follow the job description's industry", a
   assert.match(briefing.instructions, /Do not assume the job is in software/);
   assert.match(briefing.instructions, /Never write "no experience"/);
 });
+
+test("weekly hours and start date have fixed answers", () => {
+  const instructions = buildVoiceInstructions({ defaultPrompt, resume: "Analyst at Acme." });
+  assert.match(instructions, /30 to 40 hours a week/);
+  assert.match(instructions, /I can start right away/);
+  assert.match(buildBriefingRequest({ resume: "x" }).instructions, /weekly hours or start date: those answers are fixed/);
+  assert.equal(opensWithNo("I can start right away."), false);
+  assert.equal(isHypotheticalAnswer("I can put in 30 to 40 hours a week."), false);
+  assert.equal(isDeferral("I can start right away."), false);
+});

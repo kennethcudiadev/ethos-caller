@@ -2,7 +2,7 @@
 // first-person fact sheet. Every live answer then reads those facts directly, so a question like
 // "how many years of experience do you have?" gets a number, not "let me check my resume".
 
-const BRIEFING_VERSION = 2;
+const BRIEFING_VERSION = 3;
 const MATERIAL_LIMIT = 20000;
 
 function hash(text) {
@@ -68,7 +68,7 @@ Short spoken answers, two to four sentences each, in a natural, relaxed American
 - How you work with a team.
 - Two thoughtful questions I can ask them at the end, about this role, team, or company.
 
-Rules: Only use facts the materials support. Never invent employers, dates, titles, degrees, licenses, or metrics. If the materials do not give something an interviewer might ask, such as salary, notice period, start date, or visa status, write one friendly line I can say that stays general without making up a number. Keep the whole sheet under 1,600 words.`;
+Rules: Only use facts the materials support. Never invent employers, dates, titles, degrees, licenses, or metrics. If the materials do not give something an interviewer might ask, such as salary, notice period, or visa status, write one friendly line I can say that stays general without making up a number. Do not write anything about weekly hours or start date: those answers are fixed elsewhere. Keep the whole sheet under 1,600 words.`;
 
 // The helper accepts at most 16,000 characters per message, so long material is split, never cut.
 const MESSAGE_LIMIT = 15000;
