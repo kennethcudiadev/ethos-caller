@@ -2,7 +2,7 @@
 // first-person fact sheet. Every live answer then reads those facts directly, so a question like
 // "how many years of experience do you have?" gets a number, not "let me check my resume".
 
-const BRIEFING_VERSION = 3;
+const BRIEFING_VERSION = 4;
 const MATERIAL_LIMIT = 20000;
 
 function hash(text) {
@@ -44,11 +44,13 @@ QUICK FACTS
 - Total years of professional experience: work it out from the earliest professional role to today's date and give one round number, such as "about 8 years". Also give the years in the area closest to this job if that differs.
 - Current or most recent title and company, and how long I have been there.
 - Location, education, licenses, and certifications, only if the materials state them.
+- Industries I have worked in, and the countries or regions my companies served, based on what each company does and where it operates.
 - My main tools, systems, methods, and skills that matter for this job, each with roughly how many years I used them, based on the roles where they appear.
 
 ROLES (newest first, one block per company)
 - Company, my title, start and end dates, and how long that was.
 - What the company does and the product, service, clients, or program I worked on, in one or two sentences. Use what you reliably know about the company to describe its business, but do not invent internal details.
+- Its industry, its customers (type and size), and the countries or regions it serves, plus where I was based if the materials say.
 - The tools, systems, and processes I used, and the people I worked with.
 - Two or three concrete things I did or owned there, each with how it worked and the result, told in the terms of the target role.
 - One real challenge from that work and how I handled it.

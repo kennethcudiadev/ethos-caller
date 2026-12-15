@@ -1,5 +1,5 @@
 import { helperToken, local, onConnect, onProfile, session } from "./bus.js";
-import { buildVoiceInstructions, invitesQuestions, isAssistantSpeak, isDeferral, isHypotheticalAnswer, isOperatorAside, opensWithNo, isTransientFailure, nextSpokenChunk, presenceReply, readyToSpeak, shapeSpokenAnswer, todayLabel } from "./modules/answer-context.js";
+import { buildVoiceInstructions, dropFlaggedSentences, invitesQuestions, isAssistantSpeak, isDeferral, isDisclaimer, needsNoReply, isHypotheticalAnswer, isOperatorAside, opensWithNo, isTransientFailure, nextSpokenChunk, presenceReply, readyToSpeak, shapeSpokenAnswer, todayLabel } from "./modules/answer-context.js";
 import { briefingKey, buildBriefingRequest, cleanBriefing, hasBriefingMaterials } from "./modules/candidate-briefing.js";
 import { callerAudio } from "./modules/caller-audio.js";
 import { createAssistantClient, helperHeaders, loadDefaultPrompt } from "./modules/assistant-client.js";
@@ -528,7 +528,7 @@ async function connectChat() {
 function recentMessages(excludeId = "") {
   return voice.snapshot().messages
     .filter((message) => message.id !== excludeId && message.content && message.content.trim() && (message.role === "user" || message.role === "assistant"))
-    .filter((message) => message.role !== "assistant" || (!/\[[^\]\n]{2,80}\]/.test(message.content) && !isOperatorAside(message.content) && !isDeferral(message.content) && !isAssistantSpeak(message.content)))
+    .filter((message) => message.role !== "assistant" || (!/\[[^\]\n]{2,80}\]/.test(message.content) && !isOperatorAside(message.content) && !isDeferral(message.content) && !isDisclaimer(message.content) && !isAssistantSpeak(message.content)))
     .slice(-8)
     .map((message) => ({ role: message.role, content: message.content }));
 }
@@ -717,6 +717,15 @@ async function refineTurn(fallback) {
     }
     return;
   }
+  if (needsNoReply(text)) {
+    // "Got it." or a stray "you" from the recognizer: a person waits for the next question.
+    stopPlayback();
+    voice.dropPlaceholderQuestion();
+    suppressAudio = false;
+    broadcast(SESSION_STATUS_CHANGED);
+    persist();
+    return;
+  }
   answerTurn(text, speechId, spokenDone);
 }
 
@@ -767,6 +776,7 @@ async function answerTurn(text, speechId, spokenDone) {
     const askingForQuestions = invitesQuestions(text);
     const screenReason = (visible, draft) => {
       if (isDeferral(visible)) return "deferral";
+      if (isDisclaimer(visible)) return "disclaimer";
       if (isAssistantSpeak(visible)) return "assistant";
       if (opensWithNo(visible)) return "negative";
       if (customPrompt) return "";
@@ -807,6 +817,7 @@ async function answerTurn(text, speechId, spokenDone) {
     });
     const repairs = {
       deferral: "\n\nThe previous draft stalled. It said I would check, review or look something up before answering. Nothing needs checking: my resume, my background notes and today's date are all above, and I know my own history. Answer the question right now, in my voice, with the specific fact in the first sentence. Never mention a resume, notes or looking anything up.",
+      disclaimer: "\n\nThe previous draft hedged: it skipped the question, called the example hypothetical or a scenario, said it was not a claim, or declined to name industries, customers or countries. A real candidate just answers. Answer as me from my real background: name the company, what it does, its customers and the regions it serves, and what I did there, in the past tense. No disclaimers.",
       assistant: "\n\nThe previous draft sounded like an assistant, not like me. Answer as me in a live interview. Do not offer to elaborate, do not ask whether they want more, and do not say you hope it helps.",
       negative: "\n\nThe previous draft opened with a no. Never open with no or with a gap. Open with the closest real work from my background, framed for the job description, as a concrete story from my company: what I did and the result. Then say in a few words how it carries over to what they asked.",
       aside: "\n\nThe previous draft cannot be spoken. Answer as me, from my own experience, with a real example from my current or most recent company. Do not mention a resume or say I cannot confirm something.",
@@ -831,6 +842,9 @@ async function answerTurn(text, speechId, spokenDone) {
       let released = false;
       let cutShort = false;
       let latest = "";
+      // The final allowed draft is not screened sentence by sentence while streaming. It is read in
+      // full and its clean sentences are spoken, so a hedge never turns into "sorry, you cut out".
+      const lastChance = drafts >= MAX_DRAFTS - 1;
       try {
         answer = await active.streamAnswer({
           messages: history,
@@ -839,7 +853,7 @@ async function answerTurn(text, speechId, spokenDone) {
           firstTokenMs: 12000,
           idleMs: 10000,
           onDelta: (content) => {
-            if (abort.signal.aborted || blocked || cutShort) return;
+            if (abort.signal.aborted || blocked || cutShort || lastChance) return;
             const visible = shapeSpokenAnswer(content);
             if (!visible) return;
             if (!released) {
@@ -850,7 +864,7 @@ async function answerTurn(text, speechId, spokenDone) {
                 return;
               }
               released = true;
-            } else if (isDeferral(visible.slice(queued.length)) || isAssistantSpeak(visible.slice(queued.length))) {
+            } else if (isDeferral(visible.slice(queued.length)) || isDisclaimer(visible.slice(queued.length)) || isAssistantSpeak(visible.slice(queued.length))) {
               // The answer was already being spoken; stop before the stalling sentence.
               cutShort = true;
               attemptAbort.abort();
@@ -863,7 +877,10 @@ async function answerTurn(text, speechId, spokenDone) {
           },
         });
         answer = shapeSpokenAnswer(answer);
-        if (!released) {
+        if (lastChance && !released) {
+          answer = dropFlaggedSentences(answer);
+          if (!answer) blocked = "empty";
+        } else if (!released) {
           blocked = blocked || (answer ? screenReason(answer, drafts) : "empty");
           if (blocked) answer = "";
         }

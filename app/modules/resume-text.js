@@ -216,13 +216,91 @@ export async function textFromPdf(bytes) {
   return cleanResume(pieces.join(" "));
 }
 
+// A real resume has a few hundred characters at the very least. Less than that means the reader
+// failed (often a PDF with embedded fonts) and the answer model would know nothing about my work.
+export const MIN_RESUME_CHARS = 300;
+
+async function inflateRaw(bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+// A .docx file is a zip archive; the text lives in word/document.xml.
+export async function textFromDocx(bytes) {
+  const source = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const view = new DataView(source.buffer, source.byteOffset, source.byteLength);
+  let end = -1;
+  for (let index = source.length - 22; index >= Math.max(0, source.length - 66000); index -= 1) {
+    if (view.getUint32(index, true) === 0x06054b50) { end = index; break; }
+  }
+  if (end < 0) throw new Error("That Word file could not be opened. Save it again as .docx or upload a .txt copy.");
+  const count = view.getUint16(end + 10, true);
+  let entry = view.getUint32(end + 16, true);
+  for (let item = 0; item < count && entry + 46 <= source.length; item += 1) {
+    if (view.getUint32(entry, true) !== 0x02014b50) break;
+    const method = view.getUint16(entry + 10, true);
+    const compressed = view.getUint32(entry + 20, true);
+    const nameLength = view.getUint16(entry + 28, true);
+    const extraLength = view.getUint16(entry + 30, true);
+    const commentLength = view.getUint16(entry + 32, true);
+    const local = view.getUint32(entry + 42, true);
+    const name = new TextDecoder().decode(source.subarray(entry + 46, entry + 46 + nameLength));
+    entry += 46 + nameLength + extraLength + commentLength;
+    if (name !== "word/document.xml") continue;
+    const dataStart = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
+    const raw = source.subarray(dataStart, dataStart + compressed);
+    const xml = new TextDecoder().decode(method === 8 ? await inflateRaw(raw) : raw);
+    const text = xml
+      .replace(/<w:tab\/>/g, "\t")
+      .replace(/<w:br\/>|<\/w:p>/g, "\n")
+      .replace(/<[^>]+>/g, "")
+      .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+    return cleanResume(text);
+  }
+  throw new Error("That Word file had no document text. Upload a .txt copy.");
+}
+
+// pdf.js (Mozilla's PDF engine) reads the embedded-font PDFs that Word, Google Docs and resume
+// builders produce. It is used when app/vendor/pdfjs is present; otherwise the small parser runs.
+async function textFromPdfjs(bytes) {
+  if (typeof document === "undefined") return "";
+  let lib;
+  try {
+    lib = await import("../vendor/pdfjs/pdf.min.js");
+  } catch {
+    return "";
+  }
+  lib.GlobalWorkerOptions.workerSrc = new URL("../vendor/pdfjs/pdf.worker.min.js", import.meta.url).href;
+  const doc = await lib.getDocument({ data: bytes.slice(), isEvalSupported: false }).promise;
+  const pages = [];
+  for (let number = 1; number <= doc.numPages; number += 1) {
+    const content = await (await doc.getPage(number)).getTextContent();
+    pages.push(content.items.map((item) => `${item.str || ""}${item.hasEOL ? "\n" : " "}`).join(""));
+  }
+  await doc.destroy();
+  return cleanResume(pages.join("\n\n").replace(/[ \t]+/g, " "));
+}
+
+export function checkResumeText(text, name = "that file") {
+  const value = String(text || "");
+  if (!value.trim()) throw new Error(`No text could be read from ${name}. Upload the resume as a .docx or .txt file.`);
+  if (value.length < MIN_RESUME_CHARS || !looksReadable(value)) {
+    throw new Error(`Only ${value.length} readable characters came out of ${name}, so the answers would know nothing about your work. Upload the resume as a .docx or .txt file instead.`);
+  }
+  return value;
+}
+
 export async function textFromResumeFile(file) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const name = String(file.name || "");
-  const text = /\.pdf$/i.test(name) || file.type === "application/pdf"
-    ? await textFromPdf(bytes)
-    : cleanResume(new TextDecoder("utf-8", { fatal: false }).decode(bytes));
-  if (!text) throw new Error("That file had no readable text. Upload a .txt or .md copy.");
-  if (!looksReadable(text)) throw new Error("The text in that PDF came out garbled. Save the resume as a .txt file (or copy and paste it into a .txt file) and upload that.");
-  return text;
+  let text;
+  if (/\.pdf$/i.test(name) || file.type === "application/pdf") {
+    text = await textFromPdfjs(bytes).catch(() => "");
+    if (text.length < MIN_RESUME_CHARS || !looksReadable(text)) text = await textFromPdf(bytes);
+  } else if (/\.docx$/i.test(name) || /officedocument\.wordprocessingml/.test(file.type || "")) {
+    text = await textFromDocx(bytes);
+  } else {
+    text = cleanResume(new TextDecoder("utf-8", { fatal: false }).decode(bytes));
+  }
+  return checkResumeText(text, name || "that file");
 }

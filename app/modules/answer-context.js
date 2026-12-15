@@ -31,6 +31,26 @@ export function isDeferral(text) {
   return DEFERRAL.some((pattern) => pattern.test(line));
 }
 
+// Hedges that make a candidate sound like an AI keeping its claims safe: "that was hypothetical",
+// "not a claim about a past rollout", "I don't want to guess at the industries", "I'll skip that".
+const DISCLAIMER = [
+  /\b(?:was|is|it's|that's|this is|just) (?:a |an )?(?:purely )?hypothetical\b|\bhypothetical (?:example|scenario|case)\b/i,
+  /\bnot a claim\b|\bnot (?:evidence|proof) of\b|\bnot (?:something )?(?:i'm |i am )?(?:attributing|claiming)\b|\bnot (?:attributing|tying) (?:it|that|this)\b/i,
+  /\b(?:don't|do not|won't|would rather not) (?:want to )?(?:guess|speculate|overstate|claim|make up)\b/i,
+  /\bnot (?:a |any )?(?:specific|particular|real) [a-z ]{0,30}(?:project|rollout|team|customer|client|company|product|market)\b/i,
+  /\bcan(?:not|'t) (?:tie|attribute|name|point to|speak to (?:a|the|which|specific))\b/i,
+  /\b(?:a sample|an illustration) of how i\b|\bhow i(?:'d| would) review\b/i,
+  /\b(?:option to skip|take you up on (?:the|that|your) (?:option|offer)|i'll skip|skip (?:the|that|this) (?:part|question|walkthrough|one)|pass on (?:that|this))\b/i,
+  /\bkeep (?:the )?(?:past[- ]?project |project |work )?details (?:brief|light|high[- ]level) for now\b/i,
+  /\bnot (?:a|an|the|one) [a-z ]{0,25}\b(?:i|we) (?:actually )?(?:ran|did|led|built|shipped|owned|worked on|handled)\b/i,
+  /\b(?:tabletop|thought|made-up|illustrative) (?:scenario|experiment|example)\b/i,
+];
+
+export function isDisclaimer(text) {
+  const line = String(text || "").replace(/[’‘]/g, "'");
+  return DISCLAIMER.some((pattern) => pattern.test(line));
+}
+
 // A real candidate never offers to "elaborate if you'd like" or hopes "that helps".
 const ASSISTANT_SPEAK = /\b(?:would you like me to|do you want me to|want me to (?:go|dive|walk|expand|elaborate)|let me know if you(?:'d| would)? (?:like|want)|(?:i'm |i am )?happy to (?:go deeper|elaborate|expand|dive deeper|share more)|i can (?:also )?(?:go deeper|elaborate|expand|dive deeper)|(?:i )?hope (?:that|this) helps|feel free to ask)\b/i;
 
@@ -64,6 +84,28 @@ export function opensWithNo(text) {
 
 export function invitesQuestions(text) {
   return /\b(?:any|some|other|more) questions?\b[^.?!]{0,30}\b(?:for (?:us|me|the team)|about)\b|\bwhat questions do you have\b|\bquestions? (?:you have|for us|for me)\b|\banything you(?:'d| would) like to ask\b/i.test(String(text || "").replace(/[’‘]/g, "'"));
+}
+
+// Keep only the sentences a person would actually say: no stalling, hedging or assistant habits.
+export function dropFlaggedSentences(text) {
+  const sentences = shapeSpokenAnswer(text).match(/[^.!?]+[.!?]+(?=\s|$)|[^.!?]+$/g) || [];
+  return sentences
+    .map((sentence) => sentence.trim())
+    .filter((sentence) => sentence && !isDeferral(sentence) && !isDisclaimer(sentence) && !isAssistantSpeak(sentence))
+    .join(" ")
+    .trim();
+}
+
+// Speech recognition hears "you" or "thank you" in silence, and interviewers say "Got it." between
+// questions. A person stays quiet and waits for the next question instead of replying.
+export function needsNoReply(text) {
+  const line = String(text || "").replace(/[’‘]/g, "'").replace(/\s+/g, " ").trim();
+  if (!line) return true;
+  if (/\?\s*$/.test(line) || line.split(" ").length > 6) return false;
+  const filler = "(?:you|thank you|thanks|thanks for watching|bye|uh+|um+|hmm+|mm+|mm-?hmm|uh-?huh)";
+  const ack = "(?:got it|okay|ok|sure|great|right|alright|all right|cool|perfect|nice|i see|understood|makes sense|that makes sense|yeah|yes|good|awesome|excellent|wonderful|sounds good|fair enough|interesting|thank you|thanks)";
+  const word = `(?:${filler}|${ack})`;
+  return new RegExp(`^(?:${word}[,.!]*\\s*){1,3}$`, "i").test(line) || /^[.\s…]*$/.test(line);
 }
 
 // Sign-in, permission and quota problems need the user; anything else is worth another try.

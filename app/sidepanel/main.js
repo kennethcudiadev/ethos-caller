@@ -17,7 +17,7 @@ import {
 import { connect as connectPort, helperToken, local } from "../bus.js";
 import { createAssistantClient, helperHeaders } from "../modules/assistant-client.js";
 import { chooseSpeaker, isVirtualCable, resolveListenSource, playbackDefaults } from "../modules/voice-session.js";
-import { textFromResumeFile } from "../modules/resume-text.js";
+import { MIN_RESUME_CHARS, textFromResumeFile } from "../modules/resume-text.js";
 import { PROMPT_LIMIT } from "../modules/answer-context.js";
 import { callerAudio } from "../modules/caller-audio.js";
 
@@ -796,9 +796,14 @@ function openChatSignIn() {
 for (const kind of ["resume", "prompt"]) {
   document.querySelector("#choose-" + kind).addEventListener("click", () => document.querySelector("#" + kind + "-file").click());
 }
-function showResume(name) {
-  document.querySelector("#resume-name").textContent = name ? `Current resume: ${name}` : "No resume uploaded";
+function showResume(name, length = 0) {
+  const read = name ? ` (${length.toLocaleString()} characters read)` : "";
+  document.querySelector("#resume-name").textContent = name ? `Current resume: ${name}${read}` : "No resume uploaded";
   document.querySelector("#choose-resume").textContent = name ? "Replace resume" : "Choose resume";
+  // A resume saved before the stricter reader may hold almost nothing; say so before the call.
+  document.querySelector("#resume-error").textContent = name && length < MIN_RESUME_CHARS
+    ? "Almost no text was read from this resume, so answers cannot talk about your work. Upload it again as a .docx or .txt file."
+    : "";
 }
 document.querySelector("#resume-file").addEventListener("change", async (event) => {
   const file = event.target.files?.[0];
@@ -809,7 +814,7 @@ document.querySelector("#resume-file").addEventListener("change", async (event) 
   try {
     const text = await textFromResumeFile(file);
     await local.set({ [RESUME_KEY]: text, [RESUME_NAME_KEY]: file.name });
-    showResume(file.name);
+    showResume(file.name, text.length);
     requestBriefing(0);
   } catch (error) {
     errorNote.textContent = error.message || "That resume could not be read.";
@@ -938,9 +943,16 @@ durationTimer = window.setInterval(() => {
 }, 1000);
 
 loadSettings().then(async () => {
-  const saved = await local.get([RESUME_NAME_KEY, CONTEXT_KEY, JOB_DESCRIPTION_KEY, PROMPT_KEY, PROMPT_NAME_KEY]);
+  const saved = await local.get([RESUME_KEY, RESUME_NAME_KEY, CONTEXT_KEY, JOB_DESCRIPTION_KEY, PROMPT_KEY, PROMPT_NAME_KEY]);
   document.querySelector("#job-description").value = saved[JOB_DESCRIPTION_KEY] || "";
-  showResume(saved[RESUME_NAME_KEY]);
+  showResume(saved[RESUME_NAME_KEY], String(saved[RESUME_KEY] || "").length);
+  const resumeLength = String(saved[RESUME_KEY] || "").trim().length;
+  if (resumeLength < MIN_RESUME_CHARS) {
+    localError = resumeLength
+      ? "Your resume could not be read (almost no text came out). Open Interview context and upload it as a .docx or .txt file."
+      : "No resume is loaded. Open Interview context and upload your resume so answers can talk about your work.";
+    render();
+  }
   renderBriefing();
   showPrompt(saved[PROMPT_KEY] ? (saved[PROMPT_NAME_KEY] || "uploaded prompt") : "");
   document.querySelector("#interview-context").value = "";
