@@ -4,7 +4,16 @@ function cleanResume(text) {
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim()
-    .slice(0, 12000);
+    .slice(0, 20000);
+}
+
+// PDFs with embedded (CID) fonts often come out as symbol soup. Feeding that to the answer model
+// leaves it with nothing to answer from, so such a file is refused with a clear way forward.
+export function looksReadable(text) {
+  const tokens = String(text || "").split(/\s+/).filter(Boolean);
+  if (tokens.length < 30) return tokens.some((token) => /[A-Za-z]{2,}/.test(token));
+  const words = tokens.filter((token) => /^[^A-Za-z]{0,3}[A-Za-z][A-Za-z'’.\-/&+#]*[^A-Za-z]{0,3}$/.test(token) && /[A-Za-z]{2,}/.test(token));
+  return words.length / tokens.length >= 0.4;
 }
 
 function literalStrings(text) {
@@ -214,5 +223,6 @@ export async function textFromResumeFile(file) {
     ? await textFromPdf(bytes)
     : cleanResume(new TextDecoder("utf-8", { fatal: false }).decode(bytes));
   if (!text) throw new Error("That file had no readable text. Upload a .txt or .md copy.");
+  if (!looksReadable(text)) throw new Error("The text in that PDF came out garbled. Save the resume as a .txt file (or copy and paste it into a .txt file) and upload that.");
   return text;
 }

@@ -1,5 +1,6 @@
 import { helperToken, local, onConnect, onProfile, session } from "./bus.js";
-import { buildVoiceInstructions, isHypotheticalAnswer, isOperatorAside, nextSpokenChunk, presenceReply, readyToSpeak, shapeSpokenAnswer } from "./modules/answer-context.js";
+import { buildVoiceInstructions, invitesQuestions, isAssistantSpeak, isDeferral, isHypotheticalAnswer, isOperatorAside, opensWithNo, isTransientFailure, nextSpokenChunk, presenceReply, readyToSpeak, shapeSpokenAnswer, todayLabel } from "./modules/answer-context.js";
+import { briefingKey, buildBriefingRequest, cleanBriefing, hasBriefingMaterials } from "./modules/candidate-briefing.js";
 import { callerAudio } from "./modules/caller-audio.js";
 import { createAssistantClient, helperHeaders, loadDefaultPrompt } from "./modules/assistant-client.js";
 import { createNativeSpeechForwarder, encodePcm } from "./modules/windows-speech.js";
@@ -19,6 +20,7 @@ import {
   UI_CONNECT_CHATGPT,
   UI_DISCONNECT_CHATGPT,
   UI_DEVICE_LOST,
+  UI_PREPARE_BRIEFING,
   UI_GET_STATE,
   UI_SELECT_DEVICE,
   UI_SELECT_MONITOR,
@@ -92,6 +94,7 @@ const CONTEXT_KEY = "ethosInterviewContext";
 const JOB_DESCRIPTION_KEY = "ethosJobDescription";
 const PROMPT_KEY = "ethosPromptText";
 const DEVICES_KEY = "ethosDevices";
+const BRIEFING_KEY = "ethosBriefing";
 // A failed startup read can be retried when the first answer needs it.
 loadDefaultPrompt().catch(() => {});
 let disconnecting = false;
@@ -359,6 +362,7 @@ async function startPanelSession(deviceId, deviceName) {
   startLock = true;
   suppressRecover = true;
   userStop = false;
+  prepareBriefing();
   localListen = false;
   localHeard = false;
   localBusy = false;
@@ -435,6 +439,7 @@ async function refreshAccount() {
       connecting: connected ? false : connecting,
       note,
     });
+    if (connected) prepareBriefing();
   } catch {
     if (generation !== connectGeneration) return;
     voice.setChat({ connected: false, connecting, note: voice.state.chatNote });
@@ -510,6 +515,7 @@ async function connectChat() {
         await local.set({ [CHAT_PROFILE_KEY]: status.profileId });
         voice.setChat({ connected: true, connecting: false, note: "" });
         broadcast(SESSION_STATUS_CHANGED);
+        prepareBriefing();
         return;
       }
     } catch { /* keep waiting for the sign-in window */ }
@@ -519,12 +525,94 @@ async function connectChat() {
   await refreshAccount();
 }
 
-function recentMessages() {
+function recentMessages(excludeId = "") {
   return voice.snapshot().messages
-    .filter((message) => message.content && (message.role === "user" || message.role === "assistant"))
-    .filter((message) => message.role !== "assistant" || (!/\[[^\]\n]{2,80}\]/.test(message.content) && !isOperatorAside(message.content)))
+    .filter((message) => message.id !== excludeId && message.content && message.content.trim() && (message.role === "user" || message.role === "assistant"))
+    .filter((message) => message.role !== "assistant" || (!/\[[^\]\n]{2,80}\]/.test(message.content) && !isOperatorAside(message.content) && !isDeferral(message.content) && !isAssistantSpeak(message.content)))
     .slice(-8)
     .map((message) => ({ role: message.role, content: message.content }));
+}
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The pre-call briefing: the model studies the resume and job description once, before questions
+// arrive, and every answer reads the resulting fact sheet. It is cached until the materials change.
+let briefingRun = null;
+
+async function readMaterials() {
+  const saved = await local.get([RESUME_KEY, CONTEXT_KEY, JOB_DESCRIPTION_KEY, BRIEFING_KEY]);
+  return {
+    resume: String(saved[RESUME_KEY] || ""),
+    jobDescription: String(saved[JOB_DESCRIPTION_KEY] || ""),
+    context: String(saved[CONTEXT_KEY] || ""),
+    cached: saved[BRIEFING_KEY] || null,
+  };
+}
+
+function setBriefingStatus(status) {
+  if (voice.state.briefingStatus === status) return;
+  voice.setBriefing(status);
+  broadcast(SESSION_STATUS_CHANGED);
+}
+
+async function currentBriefing() {
+  const materials = await readMaterials();
+  if (!hasBriefingMaterials(materials)) return "";
+  return materials.cached?.key === briefingKey(materials) ? String(materials.cached.text || "") : "";
+}
+
+function prepareBriefing() {
+  return (async () => {
+    const materials = await readMaterials();
+    if (!hasBriefingMaterials(materials)) {
+      briefingRun?.abort.abort();
+      setBriefingStatus("none");
+      return "";
+    }
+    const key = briefingKey(materials);
+    if (materials.cached?.key === key && materials.cached.text) {
+      setBriefingStatus("ready");
+      return String(materials.cached.text);
+    }
+    if (briefingRun?.key === key) return briefingRun.promise;
+    if (!voice.state.chatConnected) return "";
+    briefingRun?.abort.abort();
+    const run = { key, abort: new AbortController(), promise: null };
+    briefingRun = run;
+    run.promise = (async () => {
+      setBriefingStatus("preparing");
+      try {
+        const client = createAssistantClient({ token: await helperToken() });
+        const request = buildBriefingRequest({ ...materials, today: todayLabel() });
+        let text = "";
+        for (let attempt = 0; attempt < 3 && !text; attempt += 1) {
+          try {
+            text = cleanBriefing(await client.streamAnswer({
+              ...request,
+              lane: "briefing",
+              signal: run.abort.signal,
+              firstTokenMs: 90000,
+              idleMs: 30000,
+            }));
+          } catch (error) {
+            if (run.abort.signal.aborted || !isTransientFailure(error.message) || attempt === 2) throw error;
+            await delay(1500 * (attempt + 1));
+          }
+        }
+        if (!text) throw new Error("The background summary came back empty.");
+        if (briefingKey(await readMaterials()) !== key) return "";
+        await local.set({ [BRIEFING_KEY]: { key, text, createdAt: Date.now() } });
+        if (briefingRun === run) setBriefingStatus("ready");
+        return text;
+      } catch {
+        if (briefingRun === run && !run.abort.signal.aborted) setBriefingStatus("failed");
+        return "";
+      } finally {
+        if (briefingRun === run) briefingRun = null;
+      }
+    })();
+    return run.promise;
+  })().catch(() => "");
 }
 
 function stopPlayback() {
@@ -673,10 +761,19 @@ async function answerTurn(text, speechId, spokenDone) {
     let queued = "";
     let clips = 0;
     let speakChain = Promise.resolve();
-    // The built-in interview rules (scripted replies, retries, answer filters) only apply to the built-in prompt.
+    // The built-in interview rules (scripted replies, style filters) only apply to the built-in prompt.
+    // A stalling draft ("let me check my resume") is never spoken, whichever prompt is in use.
     const scripted = customPrompt ? "" : presenceReply(text);
-    const attempts = customPrompt ? 1 : 2;
-    const screened = (visible, attempt) => !customPrompt && (isOperatorAside(visible) || (attempt === 0 && isHypotheticalAnswer(visible)));
+    const askingForQuestions = invitesQuestions(text);
+    const screenReason = (visible, draft) => {
+      if (isDeferral(visible)) return "deferral";
+      if (isAssistantSpeak(visible)) return "assistant";
+      if (opensWithNo(visible)) return "negative";
+      if (customPrompt) return "";
+      if (isOperatorAside(visible)) return "aside";
+      if (draft === 0 && !askingForQuestions && isHypotheticalAnswer(visible)) return "hypothetical";
+      return "";
+    };
     const queueText = (visible, flush) => {
       if (!visible) return;
       if (!visible.startsWith(queued)) {
@@ -705,55 +802,108 @@ async function answerTurn(text, speechId, spokenDone) {
       resume: saved[RESUME_KEY],
       context: saved[CONTEXT_KEY],
       jobDescription: saved[JOB_DESCRIPTION_KEY],
+      briefing: await currentBriefing(),
+      today: todayLabel(),
     });
-    const repair = "\n\nThe previous draft cannot be spoken. Use the past tense. Name my current company or my most recent company and its product in the first sentence. Do not say I'd or I would. Start with one word at most.";
+    const repairs = {
+      deferral: "\n\nThe previous draft stalled. It said I would check, review or look something up before answering. Nothing needs checking: my resume, my background notes and today's date are all above, and I know my own history. Answer the question right now, in my voice, with the specific fact in the first sentence. Never mention a resume, notes or looking anything up.",
+      assistant: "\n\nThe previous draft sounded like an assistant, not like me. Answer as me in a live interview. Do not offer to elaborate, do not ask whether they want more, and do not say you hope it helps.",
+      negative: "\n\nThe previous draft opened with a no. Never open with no or with a gap. Open with the closest real work from my background, framed for the job description, as a concrete story from my company: what I did and the result. Then say in a few words how it carries over to what they asked.",
+      aside: "\n\nThe previous draft cannot be spoken. Answer as me, from my own experience, with a real example from my current or most recent company. Do not mention a resume or say I cannot confirm something.",
+      hypothetical: "\n\nThe previous draft cannot be spoken. Use the past tense. Name my current company or my most recent company and its product in the first sentence. Do not say I'd or I would. Start with one word at most.",
+    };
+    const history = recentMessages(replyId);
+    const answerStarted = Date.now();
+    const ANSWER_DEADLINE_MS = 25000;
+    const MAX_DRAFTS = 3;
+    const MAX_FAILURES = 3;
     let answer = scripted;
-    if (!answer) {
-      for (let attempt = 0; attempt < attempts && !answer; attempt += 1) {
-        const attemptAbort = new AbortController();
-        const stopAttempt = () => attemptAbort.abort();
-        abort.signal.addEventListener("abort", stopAttempt);
-        let blocked = false;
-        let released = false;
-        try {
-          answer = await active.streamAnswer({
-            messages: recentMessages().filter((message) => message.content.trim()),
-            instructions: baseInstructions + (attempt ? repair : ""),
-            signal: attemptAbort.signal,
-            onDelta: (content) => {
-              const visible = shapeSpokenAnswer(content);
-              voice.appendReply(replyId, visible);
-              broadcast(SESSION_STATUS_CHANGED);
-              if (abort.signal.aborted || blocked || !visible) return;
-              if (!released) {
-                if (!readyToSpeak(visible)) return;
-                if (screened(visible, attempt)) {
-                  blocked = true;
-                  attemptAbort.abort();
-                  return;
-                }
-                released = true;
+    let repair = "";
+    let drafts = 0;
+    let failures = 0;
+    let lastFailure = null;
+    let fallbackNote = "";
+    while (!answer && !abort.signal.aborted) {
+      const attemptAbort = new AbortController();
+      const stopAttempt = () => attemptAbort.abort();
+      abort.signal.addEventListener("abort", stopAttempt);
+      let blocked = "";
+      let released = false;
+      let cutShort = false;
+      let latest = "";
+      try {
+        answer = await active.streamAnswer({
+          messages: history,
+          instructions: baseInstructions + repair,
+          signal: attemptAbort.signal,
+          firstTokenMs: 12000,
+          idleMs: 10000,
+          onDelta: (content) => {
+            if (abort.signal.aborted || blocked || cutShort) return;
+            const visible = shapeSpokenAnswer(content);
+            if (!visible) return;
+            if (!released) {
+              if (!readyToSpeak(visible)) return;
+              blocked = screenReason(visible, drafts);
+              if (blocked) {
+                attemptAbort.abort();
+                return;
               }
-              queueText(visible, false);
-            },
-          });
-          answer = shapeSpokenAnswer(answer);
-          if (!answer || screened(answer, attempt)) {
-            blocked = true;
-            answer = "";
-          }
-        } catch (error) {
-          if (abort.signal.aborted) throw error;
-          if (!blocked) throw error;
-          answer = "";
-        } finally {
-          abort.signal.removeEventListener("abort", stopAttempt);
+              released = true;
+            } else if (isDeferral(visible.slice(queued.length)) || isAssistantSpeak(visible.slice(queued.length))) {
+              // The answer was already being spoken; stop before the stalling sentence.
+              cutShort = true;
+              attemptAbort.abort();
+              return;
+            }
+            latest = visible;
+            voice.appendReply(replyId, visible);
+            broadcast(SESSION_STATUS_CHANGED);
+            queueText(visible, false);
+          },
+        });
+        answer = shapeSpokenAnswer(answer);
+        if (!released) {
+          blocked = blocked || (answer ? screenReason(answer, drafts) : "empty");
+          if (blocked) answer = "";
         }
-        if (!answer) {
-          queued = "";
-          voice.appendReply(replyId, "");
+      } catch (error) {
+        if (abort.signal.aborted) throw error;
+        if (released) {
+          // Part of the answer is already playing. Finish the sentences that arrived instead of
+          // cutting the speech off and leaving the interviewer waiting.
+          const partial = cutShort ? "" : shapeSpokenAnswer(error?.partial || latest);
+          const lastStop = Math.max(partial.lastIndexOf(". "), partial.lastIndexOf("? "), partial.lastIndexOf("! "));
+          const complete = /[.!?]$/.test(partial) ? partial : (lastStop > 0 ? partial.slice(0, lastStop + 1) : "");
+          answer = complete.startsWith(queued) && complete.length > queued.length ? complete : queued;
+          if (!answer) answer = latest;
+        } else if (!blocked) {
+          if (!isTransientFailure(error?.message)) throw error;
+          lastFailure = error;
+          failures += 1;
         }
+      } finally {
+        abort.signal.removeEventListener("abort", stopAttempt);
       }
+      if (answer || abort.signal.aborted) break;
+      queued = "";
+      voice.appendReply(replyId, "");
+      broadcast(SESSION_STATUS_CHANGED);
+      if (blocked) {
+        drafts += 1;
+        repair = repairs[blocked] || "";
+      }
+      const outOfTime = Date.now() - answerStarted > ANSWER_DEADLINE_MS;
+      if (drafts >= MAX_DRAFTS || failures >= MAX_FAILURES || outOfTime) break;
+      if (!blocked) await delay(/slow down/i.test(lastFailure?.message || "") ? 1500 : 300 * failures);
+    }
+    if (!answer && !abort.signal.aborted) {
+      // Silence makes the interviewer ask "are you there?". Say something a person would say on a
+      // bad line so they repeat the question, and the next turn gets a fresh try.
+      answer = "Sorry, you cut out for a second there. Could you say that one more time?";
+      fallbackNote = lastFailure
+        ? `ChatGPT did not answer (${friendlyError(lastFailure.message)}), so the caller was asked to repeat the question.`
+        : "ChatGPT did not give a usable answer, so the caller was asked to repeat the question.";
     }
     if (abort.signal.aborted) return;
     const body = shapeSpokenAnswer(answer);
@@ -772,6 +922,7 @@ async function answerTurn(text, speechId, spokenDone) {
     await new Promise((resolve) => setTimeout(resolve, 600));
     if (abort.signal.aborted) return;
     voice.finishSpeaking(replyId);
+    if (fallbackNote) voice.state.lastError = fallbackNote;
     broadcast(SESSION_STATUS_CHANGED);
     persist();
   } catch (error) {
@@ -894,6 +1045,10 @@ function handlePanelMessage(message) {
   }
   if (message.type === UI_DISCONNECT_CHATGPT) {
     disconnectChat();
+    return;
+  }
+  if (message.type === UI_PREPARE_BRIEFING) {
+    prepareBriefing();
     return;
   }
   if (message.type === UI_DEVICE_LOST) {

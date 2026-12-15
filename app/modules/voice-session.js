@@ -87,7 +87,9 @@ export function friendlyError(message) {
 export function chatNeedsConnect(message) {
   const text = String(message || "");
   if (/playback|microphone|audio device|speaker|offscreen|speech host/i.test(text)) return false;
-  return /reauth|sign in again|session is no longer|connect chatgpt|connect your chatgpt|not signed in|unauthorized|plan usage|plan permission|authorization was declined|registration was rejected|did not accept the signed-in|no chatgpt model|did not start an answer|did not finish the answer|request failed|usage limit|pair the extension/i.test(text);
+  // A dropped or failed answer is retried on the next question; only sign-in and plan problems need Connect.
+  if (/could not check plan usage|try again later|temporarily|took too long|stopped in the middle|did not start an answer|did not finish|request failed|stream ended/i.test(text)) return false;
+  return /reauth|sign in again|session is no longer|connect chatgpt|connect your chatgpt|not signed in|unauthorized|plan usage|plan permission|authorization was declined|registration was rejected|did not accept the signed-in|no chatgpt model|usage limit|pair the extension/i.test(text);
 }
 
 function copyMessage(message) {
@@ -135,6 +137,7 @@ export function createVoiceSession() {
     chatConnecting: false,
     chatNote: "",
     hostFallback: false,
+    briefingStatus: "none",
   };
 
   function snapshot() {
@@ -165,6 +168,7 @@ export function createVoiceSession() {
       chatConnecting: state.chatConnecting,
       chatNote: state.chatNote,
       hostFallback: state.hostFallback,
+      briefingStatus: state.briefingStatus,
     };
   }
 
@@ -182,6 +186,9 @@ export function createVoiceSession() {
       state.chatConnected = connected === true;
       state.chatConnecting = connecting === true;
       state.chatNote = String(note || "");
+    },
+    setBriefing(status) {
+      state.briefingStatus = ["preparing", "ready", "failed"].includes(status) ? status : "none";
     },
     selectOutput(deviceId, deviceName, manual = true) {
       state.outputManual = manual;

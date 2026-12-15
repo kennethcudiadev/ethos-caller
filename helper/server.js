@@ -422,6 +422,7 @@ export async function createHelperServer(options = {}) {
         input: body.input,
         instructions: body.instructions,
         reasoningEffort: body.reasoningEffort,
+        lane: body.lane === "briefing" ? "briefing" : "answer",
         signal: abort.signal,
         onEvent: writeEvent,
       });

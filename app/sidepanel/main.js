@@ -4,6 +4,7 @@ import {
   UI_CONNECT_CHATGPT,
   UI_DISCONNECT_CHATGPT,
   UI_DEVICE_LOST,
+  UI_PREPARE_BRIEFING,
   UI_GET_STATE,
   UI_SELECT_DEVICE,
   UI_SELECT_MONITOR,
@@ -543,6 +544,7 @@ function render() {
 
   renderDevices();
   renderChat();
+  renderBriefing();
   renderConversation();
   renderSettings();
   noteMissingDevice();
@@ -576,6 +578,24 @@ function noteMissingDevice() {
   }
   localError = localError || "The selected audio device was disconnected. Choose another microphone.";
   post({ type: UI_SELECT_DEVICE, deviceId: null, deviceName: null });
+}
+
+const BRIEFING_NOTES = {
+  preparing: "Studying your resume and job description for the call…",
+  ready: "Ready: your background is prepared for the call.",
+  failed: "Could not prepare your background summary. Answers still use the full resume.",
+};
+
+function renderBriefing() {
+  const note = document.querySelector("#briefing-note");
+  if (!note) return;
+  const missingJob = !document.querySelector("#job-description")?.value.trim();
+  const text = [
+    BRIEFING_NOTES[state.briefingStatus] || "",
+    missingJob ? "Paste the job description so answers match the role and its industry." : "",
+  ].filter(Boolean).join(" ");
+  note.textContent = text;
+  note.hidden = !text;
 }
 
 function renderChat() {
@@ -790,6 +810,7 @@ document.querySelector("#resume-file").addEventListener("change", async (event) 
     const text = await textFromResumeFile(file);
     await local.set({ [RESUME_KEY]: text, [RESUME_NAME_KEY]: file.name });
     showResume(file.name);
+    requestBriefing(0);
   } catch (error) {
     errorNote.textContent = error.message || "That resume could not be read.";
   }
@@ -839,11 +860,20 @@ monitorSelect.addEventListener("change", () => {
   post({ type: UI_SELECT_MONITOR, deviceId: device?.deviceId || null, deviceName: device?.label || null });
   render();
 });
+// The answer model studies the materials before the call; typing pauses before it starts again.
+let briefingTimer = 0;
+function requestBriefing(wait = 4000) {
+  clearTimeout(briefingTimer);
+  briefingTimer = setTimeout(() => post({ type: UI_PREPARE_BRIEFING }), wait);
+}
 document.querySelector("#job-description").addEventListener("input", (event) => {
   local.set({ [JOB_DESCRIPTION_KEY]: event.target.value });
+  requestBriefing();
+  renderBriefing();
 });
 document.querySelector("#interview-context").addEventListener("input", (event) => {
   local.set({ [CONTEXT_KEY]: event.target.value });
+  requestBriefing();
 });
 outputSelect.addEventListener("change", () => {
   const device = selectedOutput();
@@ -911,6 +941,7 @@ loadSettings().then(async () => {
   const saved = await local.get([RESUME_NAME_KEY, CONTEXT_KEY, JOB_DESCRIPTION_KEY, PROMPT_KEY, PROMPT_NAME_KEY]);
   document.querySelector("#job-description").value = saved[JOB_DESCRIPTION_KEY] || "";
   showResume(saved[RESUME_NAME_KEY]);
+  renderBriefing();
   showPrompt(saved[PROMPT_KEY] ? (saved[PROMPT_NAME_KEY] || "uploaded prompt") : "");
   document.querySelector("#interview-context").value = "";
   if (saved[CONTEXT_KEY]) local.set({ [CONTEXT_KEY]: "" });
