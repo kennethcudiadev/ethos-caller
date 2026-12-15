@@ -264,7 +264,7 @@ test("usage-limit and incomplete streams are not treated as success", async () =
   assert.equal(incomplete.at(-1).type, "incomplete");
 });
 
-test("a second generation is rejected while the first stream is open", async () => {
+test("a second generation supersedes a stale stream instead of failing", async () => {
   const harness = createHarness();
   await harness.store.save({
     version: 1,
@@ -279,28 +279,37 @@ test("a second generation is rejected while the first stream is open", async () 
       expiresAt: Date.now() + 60 * 60 * 1000,
     }],
   });
-  let controller;
-  harness.setTokenHandler(() => new Response(new ReadableStream({
+  const controllers = [];
+  harness.setTokenHandler((_url, _body, options = {}) => new Response(new ReadableStream({
     start(streamController) {
-      controller = streamController;
+      controllers.push(streamController);
+      options.signal?.addEventListener("abort", () => {
+        streamController.error(new DOMException("The operation was aborted.", "AbortError"));
+      });
     },
   }), { status: 200, headers: { "Content-Type": "text/event-stream" } }));
-  const first = harness.service.streamResponse({
-    model: "gpt-test",
-    input: "Hello",
-    onEvent() {},
-  });
-  await assert.rejects(
-    harness.service.streamResponse({ model: "gpt-test", input: "Again", onEvent() {} }),
-    (error) => error.code === "generation_in_progress",
-  );
-  for (let attempt = 0; attempt < 50 && !controller; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
+  const waitFor = async (count) => {
+    for (let attempt = 0; attempt < 50 && controllers.length < count; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(controllers.length >= count, true, "the response stream did not open");
+  };
+  const firstEvents = [];
+  const first = harness.service.streamResponse({ model: "gpt-test", input: "Hello", onEvent: (event) => firstEvents.push(event) });
+  await waitFor(1);
+  const briefing = harness.service.streamResponse({ model: "gpt-test", input: "Brief", lane: "briefing", onEvent() {} });
+  await waitFor(2);
+  const second = harness.service.streamResponse({ model: "gpt-test", input: "Again", onEvent() {} });
+  assert.equal((await first).cancelled, true);
+  assert.equal(firstEvents.at(-1).type, "cancelled");
+  await waitFor(3);
+  const done = new TextEncoder().encode('data: {"type":"response.completed","response":{}}\n\n');
+  for (const controller of controllers.slice(1)) {
+    controller.enqueue(done);
+    controller.close();
   }
-  assert.ok(controller, "the first response stream did not open");
-  controller.enqueue(new TextEncoder().encode('data: {"type":"response.completed","response":{}}\n\n'));
-  controller.close();
-  assert.equal((await first).completed, true);
+  assert.equal((await second).completed, true);
+  assert.equal((await briefing).completed, true, "an answer must not cancel the pre-call briefing");
 });
 
 test("an unusable refresh token is cleared and the client registration remains", async () => {

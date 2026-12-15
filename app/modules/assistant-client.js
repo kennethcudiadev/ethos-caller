@@ -67,8 +67,15 @@ export async function readSse(response, onEvent) {
   }
 }
 
+// The model catalog rarely changes. Reading it once per answer added a round trip before every reply.
+const MODEL_TTL_MS = 30 * 60 * 1000;
+let cachedModel = { slug: "", at: 0 };
+
+export function forgetAnswerModel() {
+  cachedModel = { slug: "", at: 0 };
+}
+
 export function createAssistantClient({ fetchImpl = fetch, token }) {
-  let model = "";
 
   async function request(path, options = {}) {
     const headers = { ...helperHeaders(token, options.json === true), ...(options.headers || {}) };
@@ -89,6 +96,7 @@ export function createAssistantClient({ fetchImpl = fetch, token }) {
 
   return {
     async disconnect() {
+      forgetAnswerModel();
       const response = await request("/api/auth/disconnect", { method: "POST" });
       const body = await response.json().catch(() => ({}));
       if (!response.ok || !body.disconnected) throw new Error(body?.error?.message || "ChatGPT could not be disconnected.");
@@ -101,43 +109,89 @@ export function createAssistantClient({ fetchImpl = fetch, token }) {
       return body;
     },
     async ensureModel() {
-      if (model) return model;
-      const response = await request("/api/models");
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(body?.error?.message || "The ChatGPT model list is unavailable.");
-      model = chooseAnswerModel(body.models);
+      if (cachedModel.slug && Date.now() - cachedModel.at < MODEL_TTL_MS) return cachedModel.slug;
+      let response;
+      let body = {};
+      try {
+        response = await request("/api/models");
+        body = await response.json().catch(() => ({}));
+      } catch (error) {
+        if (cachedModel.slug) return cachedModel.slug;
+        throw error;
+      }
+      if (!response.ok) {
+        if (cachedModel.slug) return cachedModel.slug;
+        throw new Error(body?.error?.message || "The ChatGPT model list is unavailable.");
+      }
+      const model = chooseAnswerModel(body.models);
       if (!model) throw new Error("No ChatGPT model is available for this account.");
+      cachedModel = { slug: model, at: Date.now() };
       return model;
     },
-    async streamAnswer({ messages, instructions, signal, onDelta }) {
+    // firstTokenMs and idleMs stop a stream that has gone quiet, so a hung request becomes a
+    // quick retry instead of silence on the call. A failure carries the text received so far.
+    async streamAnswer({ messages, instructions, signal, onDelta = () => {}, lane = "answer", firstTokenMs = 0, idleMs = 0 }) {
       const selected = await this.ensureModel();
-      const response = await request("/api/responses/stream", {
-        method: "POST",
-        json: true,
-        signal,
-        body: JSON.stringify({
-          model: selected,
-          input: messages,
-          instructions: instructions || buildVoiceInstructions({ defaultPrompt: await loadDefaultPrompt() }),
-          reasoningEffort: "low",
-        }),
-      });
-      if (!response.ok) {
-        const body = await response.json().catch(() => ({}));
-        throw new Error(body?.error?.message || "ChatGPT did not start an answer.");
-      }
+      const watchdog = new AbortController();
+      const forward = () => watchdog.abort();
+      if (signal?.aborted) watchdog.abort();
+      signal?.addEventListener("abort", forward);
+      let stalled = false;
+      let timer = 0;
+      const arm = (ms) => {
+        clearTimeout(timer);
+        if (ms > 0) timer = setTimeout(() => { stalled = true; watchdog.abort(); }, ms);
+      };
       let text = "";
-      let failed = "";
-      await readSse(response, (_event, payload) => {
-        if (payload.type === "delta" && payload.text) {
-          text += payload.text;
-          onDelta(text);
-        } else if (payload.type === "failed" || payload.type === "incomplete") {
-          failed = payload.message || "ChatGPT did not finish the answer.";
+      try {
+        arm(firstTokenMs);
+        let response;
+        try {
+          response = await request("/api/responses/stream", {
+            method: "POST",
+            json: true,
+            signal: watchdog.signal,
+            body: JSON.stringify({
+              model: selected,
+              input: messages,
+              instructions: instructions || buildVoiceInstructions({ defaultPrompt: await loadDefaultPrompt() }),
+              reasoningEffort: "low",
+              lane,
+            }),
+          });
+        } catch (error) {
+          if (stalled) throw new Error("ChatGPT took too long to start the answer.");
+          throw error;
         }
-      });
-      if (failed) throw new Error(failed);
-      return text.trim();
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}));
+          throw new Error(body?.error?.message || "ChatGPT did not start an answer.");
+        }
+        let failed = "";
+        try {
+          await readSse(response, (_event, payload) => {
+            if (payload.type === "delta" && payload.text) {
+              text += payload.text;
+              arm(idleMs);
+              onDelta(text);
+            } else if (payload.type === "failed" || payload.type === "incomplete") {
+              failed = payload.message || "ChatGPT did not finish the answer.";
+            }
+          });
+        } catch (error) {
+          if (!stalled) throw error;
+          failed = text ? "ChatGPT stopped in the middle of the answer." : "ChatGPT took too long to start the answer.";
+        }
+        if (failed) {
+          const error = new Error(failed);
+          error.partial = text.trim();
+          throw error;
+        }
+        return text.trim();
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", forward);
+      }
     },
     async transcribe(wav) {
       const response = await request("/api/transcribe", {

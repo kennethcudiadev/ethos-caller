@@ -26,6 +26,12 @@ Device choices, the resume, and the uploaded prompt are saved and come back the 
 
 Speaking Frog loads `default-prompt.txt` from beside the executable when the window opens. Edit the file and reopen Speaking Frog to apply changes. The optional `{{interview_materials}}` marker places the résumé, job description and initial context within the instructions. Without the marker, Speaking Frog appends the materials.
 
+Upload the résumé as `.docx`, `.txt` or `.pdf`. The Interview context view shows how many characters were read. A file that yields almost no text is refused, and a saved résumé like that is flagged when the app opens, because answers cannot talk about your work without it. PDFs from Word, Google Docs and résumé builders use embedded fonts that the built-in PDF reader cannot decode; they are read with pdf.js when `app/vendor/pdfjs/` is present, otherwise upload a `.docx` or `.txt` copy.
+
+Before the call, Speaking Frog has the answer model study the résumé, job description and context once and write a first-person fact sheet (total years of experience worked out against today's date, each role's product, stack and stories, and ready answers to common questions). It starts when ChatGPT is connected, after a résumé upload or job description edit, and on **Start listening**; the Interview context view shows when it is ready. Every answer reads it, so factual questions get a direct answer instead of "let me check my résumé". It is cached until the materials change.
+
+If an answer draft stalls ("let me check my résumé", "I'll get back to you"), it is never spoken and is regenerated. Dropped or slow answers are retried automatically; if ChatGPT still cannot answer, the caller hears a natural request to repeat the question instead of silence.
+
 Under **Interview context → Prompt**, use **View default prompt** to read the file or upload one or more `.txt` or `.md` files as a saved override. **Use default** switches back to the startup prompt.
 
 ## Build

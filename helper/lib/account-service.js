@@ -33,7 +33,9 @@ const ATTEMPT_TTL_MS = 10 * 60 * 1000;
 export function createAccountService({ store, fetchImpl = fetch, openBrowser, log = () => {}, getRedirectUri }) {
   let pending = null;
   let refreshLock = Promise.resolve();
-  let activeStream = null;
+  // One open stream per lane. A new request supersedes a stale one in its lane instead of failing,
+  // so a retry that races the previous attempt's teardown never sees "already being generated".
+  const activeStreams = new Map();
 
   async function persist(state) {
     const hostId = await store.ensureHostId();
@@ -294,7 +296,7 @@ export function createAccountService({ store, fetchImpl = fetch, openBrowser, lo
   }
 
   async function disconnect() {
-    activeStream?.abort();
+    for (const controller of activeStreams.values()) controller.abort();
     const profile = await currentProfile();
     if (!profile) return { disconnected: true, remoteRevocationConfirmed: false };
     let remoteRevocationConfirmed = false;
@@ -361,14 +363,11 @@ export function createAccountService({ store, fetchImpl = fetch, openBrowser, lo
     return { models };
   }
 
-  async function streamResponse({ model, input, instructions, reasoningEffort, signal, onEvent }) {
-    if (activeStream) {
-      throw new HelperError("generation_in_progress", "A response is already being generated.", {
-        status: 409,
-      });
-    }
+  async function streamResponse({ model, input, instructions, reasoningEffort, lane = "answer", signal, onEvent }) {
+    const key = lane === "briefing" ? "briefing" : "answer";
+    activeStreams.get(key)?.abort();
     const controller = new AbortController();
-    activeStream = controller;
+    activeStreams.set(key, controller);
     const onAbort = () => controller.abort();
     signal?.addEventListener("abort", onAbort);
     const started = Date.now();
@@ -496,12 +495,12 @@ export function createAccountService({ store, fetchImpl = fetch, openBrowser, lo
       throw error;
     } finally {
       signal?.removeEventListener("abort", onAbort);
-      if (activeStream === controller) activeStream = null;
+      if (activeStreams.get(key) === controller) activeStreams.delete(key);
     }
   }
 
   function cancelActive() {
-    activeStream?.abort();
+    activeStreams.get("answer")?.abort();
   }
 
   return {
