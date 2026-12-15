@@ -105,3 +105,17 @@ test("the prompt and briefing cover what the recorded interview got wrong", () =
   assert.match(instructions, /only reflecting back what I said/);
   assert.match(buildBriefingRequest({ resume: "x" }).instructions, /countries or regions it serves/);
 });
+
+test("PDF reading lives in its own module and reports which reader worked", async () => {
+  const { readPdfText, textFromPdfStreams } = await import("../app/modules/pdf-text.js");
+  const pdf = Buffer.from("%PDF-1.4\n1 0 obj\n<< /Length 60 >>\nstream\nBT (Senior engineer at Northwind Payments since 2021) Tj ET\nendstream\nendobj\n%%EOF");
+  assert.equal(await textFromPdfStreams(pdf), "Senior engineer at Northwind Payments since 2021");
+  // pdf.js needs a browser page; under Node the built-in parser answers.
+  const result = await readPdfText(pdf);
+  assert.equal(result.reader, "built-in");
+  assert.equal(result.text, "Senior engineer at Northwind Payments since 2021");
+  assert.equal(result.error, null);
+  const source = readFileSync(new URL("../app/modules/pdf-text.js", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /doc\.destroy\(/, "pdf.js 6 has no PDFDocumentProxy.destroy; it threw away good text");
+  assert.match(source, /task\.destroy\(\)/);
+});
